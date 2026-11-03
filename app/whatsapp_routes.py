@@ -8,8 +8,8 @@ from .admin_routes import RESET_KEY, issue_reset_code
 from .config import settings
 from .database import Session
 from .models import ChatSession, Escalation, Setting, Tenant
-from .whatsapp import (download_media, send_document, send_image, send_text, upload_media,
-                       verify_signature)
+from .whatsapp import (download_media, send_document, send_image, send_template, send_text,
+                       upload_media, verify_signature)
 
 log = logging.getLogger("taxbot")
 router = APIRouter()
@@ -82,6 +82,38 @@ def _phone_for_staff(wa_number: str, state: dict) -> str:
     if state.get("callback_declined"):
         return "not shared - the client chose not to give a number"
     return "not available (client uses a WhatsApp username)"
+
+
+async def _alert_staff(tenant, op: str, name: str, phone: str, service: str, reason: str):
+    """Tell staff a client wants a call back. Returns (delivered, how_or_why_not).
+
+    The approved template goes first because it arrives whenever; plain text is only a backup
+    since WhatsApp blocks it unless the staff phone messaged the bot in the last 24h. Each
+    failure is logged with Meta's own reason - before, a blocked alert left one vague warning
+    and the client was still told someone would call.
+    """
+    try:
+        await send_template(tenant, op, settings.staff_alert_template,
+                            settings.staff_alert_language, [name, phone, service])
+        return True, "template"
+    except Exception as e:
+        template_err = str(e)
+        log.error("staff alert (template %s) failed: %s", settings.staff_alert_template, e)
+    try:
+        await send_text(tenant, op,
+                        "📞 Client asked to speak with staff\n\n"
+                        f"Name: {name}\nPhone: {phone}\nService: {service}\nReason: {reason}\n\n"
+                        "Please call them back during business hours.")
+        return True, "plain text"
+    except Exception as e:
+        log.error("staff alert (plain text) failed too: %s", e)
+        return False, f"template: {template_err}; text: {e}"[:300]
+
+
+def _alert_failed_note() -> str:
+    """Said to the client when no alert could be delivered, so a promise is never silently broken."""
+    return ("\n\nWe couldn't alert our team automatically just now. To make sure we reach you, "
+            f"please also email {settings.etransfer_email}.")
 
 
 def _operator(tenant) -> str | None:
@@ -194,26 +226,26 @@ async def _advance_text(db, tenant, sess, first_touch, text) -> str:
     # once, with it, rather than as a "no number yet" alert followed by a second one.
     if (state.get("_escalate") and not state.get("_escalate_logged")
             and not state.get("_need_callback")):
-        db.add(Escalation(tenant_id=tenant.id, session_id=sess.id,
-                          reason=state.get("_escalate_reason", "escalation"),
-                          context_json={k: v for k, v in state.items() if not k.startswith("_") and k not in ("sin", "spouse_sin")}))
+        esc = Escalation(tenant_id=tenant.id, session_id=sess.id,
+                         reason=state.get("_escalate_reason", "escalation"),
+                         context_json={k: v for k, v in state.items() if not k.startswith("_") and k not in ("sin", "spouse_sin")})
+        db.add(esc)
         state["_escalate_logged"] = True
         op = _operator(tenant)
+        delivered, how = False, "no operator number is set"
         if op:
             # Staff call the client back, so the alert must carry enough to dial without
             # opening the dashboard: who, what number, and what they were doing.
-            name = state.get("full_name") or state.get("corporation_name") or "Name not given yet"
-            service = state.get("service_type") or "not chosen yet"
-            try:
-                await send_text(tenant, op,
-                                "📞 Client asked to speak with staff\n\n"
-                                f"Name: {name}\n"
-                                f"Phone: {_phone_for_staff(sess.wa_number, state)}\n"
-                                f"Service: {service}\n"
-                                f"Reason: {state.get('_escalate_reason')}\n\n"
-                                "Please call them back during business hours.")
-            except Exception as e:
-                log.warning("escalation notify failed: %s", e)
+            delivered, how = await _alert_staff(
+                tenant, op,
+                state.get("full_name") or state.get("corporation_name") or "Name not given yet",
+                _phone_for_staff(sess.wa_number, state),
+                state.get("service_type") or "not chosen yet",
+                state.get("_escalate_reason") or "client requested staff")
+        esc.context_json = {**(esc.context_json or {}),
+                            "alert": f"delivered via {how}" if delivered else f"NOT delivered: {how}"}
+        if not delivered:                                  # never leave a promise silently broken
+            reply += _alert_failed_note()
 
     if done and state.get("_done") and state.get("_escalate"):   # handed off to staff (e.g. Quebec) - not a filing
         pass                                                     # escalation already logged above

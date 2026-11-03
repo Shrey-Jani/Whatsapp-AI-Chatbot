@@ -29,13 +29,48 @@ def addressee(to: str) -> dict:
     return {"recipient_type": "individual", "recipient": to}
 
 
+class WhatsAppError(Exception):
+    """A send Meta refused, carrying Meta's own explanation, not just the HTTP status."""
+
+
+def _check(r: httpx.Response) -> None:
+    """Like raise_for_status, but keep Meta's reason - "re-engagement message", "template not
+    found" - which is what made the missing staff alerts so slow to diagnose."""
+    if r.is_success:
+        return
+    try:
+        err = r.json().get("error", {})
+        detail = f"{err.get('message', '')} (code {err.get('code')})"
+    except Exception:
+        detail = r.text[:200]
+    raise WhatsAppError(f"HTTP {r.status_code}: {detail}")
+
+
+def clean_param(value, limit: int = 60) -> str:
+    """Template variables may not contain newlines, tabs or runs of spaces, and a client's
+    name is typed by the client. Collapse whitespace and cap the length."""
+    return " ".join(str(value or "").split())[:limit] or "-"
+
+
+async def send_template(tenant: Tenant, to: str, name: str, language: str, params: list) -> None:
+    """Send a pre-approved template. Unlike plain text, this is allowed outside the 24-hour
+    window - the whole reason staff alerts use it."""
+    url = f"https://graph.facebook.com/{settings.graph_api_version}/{tenant.phone_number_id}/messages"
+    payload = {"messaging_product": "whatsapp", **addressee(to), "type": "template",
+               "template": {"name": name, "language": {"code": language},
+                            "components": [{"type": "body", "parameters":
+                                            [{"type": "text", "text": clean_param(p)} for p in params]}]}}
+    headers = {"Authorization": f"Bearer {tenant.access_token}"}
+    async with httpx.AsyncClient(timeout=15) as client:
+        _check(await client.post(url, json=payload, headers=headers))
+
+
 async def send_text(tenant: Tenant, to: str, body: str) -> None:
     url = f"https://graph.facebook.com/{settings.graph_api_version}/{tenant.phone_number_id}/messages"
     payload = {"messaging_product": "whatsapp", **addressee(to), "type": "text", "text": {"body": body}}
     headers = {"Authorization": f"Bearer {tenant.access_token}"}
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.post(url, json=payload, headers=headers)
-        r.raise_for_status()
+        _check(await client.post(url, json=payload, headers=headers))
 
 
 async def download_media(tenant: Tenant, media_id: str) -> tuple[bytes, str]:

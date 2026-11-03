@@ -843,3 +843,94 @@ def test_staff_alert_uses_the_best_dialable_number():
     assert "4165550123" in _phone_for_staff("CA.123", {"phone": "4165550123"})
     assert "WhatsApp username" in _phone_for_staff("CA.123", {})
     assert "chose not to" in _phone_for_staff("CA.123", {"callback_declined": True})
+
+
+def test_template_params_are_cleaned_and_payload_is_well_formed():
+    # Meta rejects template variables with newlines, tabs or long runs of spaces, and the name
+    # in {{1}} is typed by the client. The send must also carry the exact template name + language
+    # ("en", not "en_US") and address a phone via "to".
+    import asyncio
+    import httpx
+    import app.whatsapp as wa
+    from app.models import Tenant
+
+    assert wa.clean_param("John\n  Smith\t\tJr") == "John Smith Jr"
+    assert wa.clean_param("") == "-" and wa.clean_param(None) == "-"
+    assert len(wa.clean_param("x" * 500)) == 60
+
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json=None, headers=None):
+            seen["url"], seen["json"] = url, json
+            return httpx.Response(200, json={"messages": [{"id": "x"}]})
+
+    orig = wa.httpx.AsyncClient
+    wa.httpx.AsyncClient = FakeClient
+    try:
+        t = Tenant(name="t", phone_number_id="123", access_token="tok", config={})
+        asyncio.run(wa.send_template(t, "16473001516", "staff_alert", "en",
+                                     ["A\nB", "+1 416 555 0123", "Personal Tax"]))
+    finally:
+        wa.httpx.AsyncClient = orig
+
+    body = seen["json"]
+    assert body["type"] == "template" and body["to"] == "16473001516"
+    assert body["template"]["name"] == "staff_alert" and body["template"]["language"] == {"code": "en"}
+    params = body["template"]["components"][0]["parameters"]
+    assert [p["text"] for p in params] == ["A B", "+1 416 555 0123", "Personal Tax"]
+    assert seen["url"].endswith("/123/messages")
+
+
+def test_meta_errors_keep_their_reason():
+    # A blocked alert used to log only "400 Bad Request", which hid that the cause was the
+    # 24-hour rule. The reason from Meta must survive into the log.
+    import httpx
+    import app.whatsapp as wa
+    r = httpx.Response(400, json={"error": {"message": "Re-engagement message", "code": 131047}})
+    try:
+        wa._check(r)
+        assert False, "should have raised"
+    except wa.WhatsAppError as e:
+        assert "131047" in str(e) and "Re-engagement" in str(e)
+    wa._check(httpx.Response(200, json={}))               # success passes silently
+
+
+def test_staff_alert_falls_back_and_never_fails_silently():
+    # Template first (arrives any time); plain text only as a backup; and when both fail the
+    # caller is told so it can stop promising a call nobody was told about.
+    import asyncio
+    import app.whatsapp_routes as wr
+
+    calls = []
+
+    def fakes(template_ok, text_ok):
+        async def tpl(*a, **k):
+            calls.append("template")
+            if not template_ok: raise RuntimeError("template not found")
+        async def txt(*a, **k):
+            calls.append("text")
+            if not text_ok: raise RuntimeError("re-engagement message")
+        wr.send_template, wr.send_text = tpl, txt
+
+    orig = (wr.send_template, wr.send_text)
+    try:
+        fakes(True, True); calls.clear()
+        assert asyncio.run(wr._alert_staff(None, "1", "N", "P", "S", "r")) == (True, "template")
+        assert calls == ["template"]                      # no needless second message
+
+        fakes(False, True); calls.clear()
+        assert asyncio.run(wr._alert_staff(None, "1", "N", "P", "S", "r")) == (True, "plain text")
+        assert calls == ["template", "text"]
+
+        fakes(False, False)
+        ok, why = asyncio.run(wr._alert_staff(None, "1", "N", "P", "S", "r"))
+        assert ok is False and "template not found" in why and "re-engagement" in why
+    finally:
+        wr.send_template, wr.send_text = orig
+
+    note = wr._alert_failed_note()
+    assert "couldn't alert our team" in note and "@" in note   # tells the client how else to reach us

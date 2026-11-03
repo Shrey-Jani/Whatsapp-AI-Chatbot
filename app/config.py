@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     verify_token: str = "changeme"
     app_secret: str = ""
     graph_api_version: str = "v21.0"
+    # Staff alerts go out as this pre-approved template so they arrive even when the staff phone
+    # hasn't messaged the bot in 24h (plain text is blocked then). Must match WhatsApp Manager
+    # exactly: name, and the language code the template was created in (it is "en", not "en_US").
+    staff_alert_template: str = "staff_alert"
+    staff_alert_language: str = "en"
 
     # Admin dashboard
     admin_password: str = "changeme"
