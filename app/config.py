@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     staff_alert_template: str = "staff_alert"
     staff_alert_language: str = "en"
 
+    # Google Drive copy of each finished client file (off until both are set and Ravi has
+    # clicked Connect on the dashboard). The redirect URI must match, character for character,
+    # the one registered on the OAuth client in Google Cloud - override GOOGLE_REDIRECT_URI if
+    # the Render domain ever changes.
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "https://whatsapp-ai-chatbot-mq6g.onrender.com/api/admin/drive/callback"
+
     # Admin dashboard
     admin_password: str = "changeme"
 

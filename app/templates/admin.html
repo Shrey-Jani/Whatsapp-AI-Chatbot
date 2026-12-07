@@ -74,6 +74,18 @@
         <tbody></tbody>
       </table>
 
+      <h1 style="margin-top: 32px">Google Drive</h1>
+      <div id="driveBox" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+        <span id="driveStatus" style="font-size: 14px">Checking…</span>
+        <button id="driveConnect" onclick="connectDrive()" hidden>Connect Google Drive</button>
+        <button id="driveDisconnect" onclick="disconnectDrive()" hidden>Disconnect</button>
+      </div>
+      <p style="font-size: 13px; color: #555; max-width: 640px">
+        Finished client files are saved into a "Tax Clients" folder in the Google Drive you
+        connect here. Google Drive for desktop, set to "Mirror files", then copies that folder
+        onto your computer.
+      </p>
+
       <h1 style="margin-top: 32px">Change Password</h1>
       <form
         id="changePwForm"
@@ -168,6 +180,7 @@
           ROWS = await r.json();
           render();
           loadEscalations();
+          loadDrive();
         });
 
       const show = (id, on) => {
@@ -296,6 +309,7 @@
             <button onclick="view(${r.id})">View</button>
             <button onclick="downloadPdf(${r.id})">PDF</button>
             <button onclick="downloadFull(${r.id})">Full file</button>
+            <button onclick="syncDrive(${r.id})">Sync to Drive</button>
           </td>
         </tr>`,
             )
@@ -396,6 +410,53 @@
         a.download = `summary_${id}.pdf`;
         a.click();
         URL.revokeObjectURL(a.href);
+      }
+
+      // ---- Google Drive ----
+      // Where Google sent the browser back to after Allow / Cancel (see drive_routes.py).
+      const DRIVE_NOTES = {
+        connected: "Google Drive is connected.",
+        denied: "Google Drive was not connected (you chose Cancel).",
+        badstate: "That connection link had expired. Please click Connect Google Drive again.",
+        error: "Google Drive could not be connected. Please try again, or tell your developer.",
+      };
+      async function loadDrive() {
+        const box = document.getElementById("driveStatus");
+        const r = await api("/api/admin/drive/status");
+        if (!r.ok) { box.textContent = "Could not read the Google Drive status."; return; }
+        const d = await r.json();
+        const note = new URLSearchParams(location.search).get("drive");
+        let text = d.connected ? "Connected. New client files are saved automatically."
+                 : d.configured ? "Not connected." : "Not set up on the server yet.";
+        if (note && DRIVE_NOTES[note]) text = DRIVE_NOTES[note] + " " + text;
+        if (d.last_error) text += " Last problem: " + d.last_error;
+        box.textContent = text;
+        document.getElementById("driveConnect").hidden = d.connected || !d.configured;
+        document.getElementById("driveDisconnect").hidden = !d.connected;
+      }
+      async function connectDrive() {
+        const r = await api("/api/admin/drive/connect", { method: "POST" });
+        if (!r.ok) { alert("Google Drive isn't set up on the server yet."); return; }
+        location.href = (await r.json()).url;     // to Google's Allow screen
+      }
+      async function disconnectDrive() {
+        if (!confirm("Stop saving client files to Google Drive? Files already there stay.")) return;
+        await api("/api/admin/drive/disconnect", { method: "POST" });
+        loadDrive();
+      }
+      async function syncDrive(id) {
+        const btn = event && event.target;
+        const label = btn ? btn.textContent : null;
+        if (btn) { btn.textContent = "Saving…"; btn.disabled = true; }
+        try {
+          const r = await api(`/api/admin/drive/sync/${id}`, { method: "POST" });
+          const d = await r.json().catch(() => ({}));
+          if (r.ok && d.ok) alert("Saved to Google Drive: " + d.file);
+          else alert("Could not save to Google Drive: " + (d.error || d.detail || r.status));
+        } finally {
+          if (btn) { btn.textContent = label; btn.disabled = false; }
+          loadDrive();
+        }
       }
 
       // auto-login if key already stored

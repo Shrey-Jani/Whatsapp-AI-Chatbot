@@ -12,6 +12,8 @@ from .admin_routes import reset_router as admin_reset_router
 from .admin_routes import router as admin_router
 from .chat_routes import router as chat_router
 from .database import init_db
+from .drive_routes import callback_router as drive_callback_router
+from .drive_routes import router as drive_router
 from .whatsapp_routes import router as whatsapp_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -36,6 +38,8 @@ app.include_router(whatsapp_router)
 app.include_router(chat_router)
 app.include_router(admin_router)
 app.include_router(admin_reset_router)   # forgot-password, no auth by design
+app.include_router(drive_router)
+app.include_router(drive_callback_router)   # Google's redirect lands here; guarded by `state`
 
 
 @app.exception_handler(Exception)

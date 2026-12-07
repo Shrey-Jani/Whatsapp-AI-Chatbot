@@ -934,3 +934,350 @@ def test_staff_alert_falls_back_and_never_fails_silently():
 
     note = wr._alert_failed_note()
     assert "couldn't alert our team" in note and "@" in note   # tells the client how else to reach us
+
+
+# ---------------------------------------------------------------- Google Drive copy (Google faked)
+
+class _FakeDB:
+    """Just enough of an AsyncSession for app.drive: keyed rows, a DriveFile list, commits."""
+    def __init__(self):
+        self.rows, self.drive_files, self.commits = {}, [], 0
+
+    async def get(self, model, key): return self.rows.get((model, key))
+
+    def add(self, obj):
+        from app.models import DriveFile, Setting
+        if isinstance(obj, Setting): self.rows[(Setting, obj.key)] = obj
+        elif isinstance(obj, DriveFile): self.drive_files.append(obj)
+
+    async def delete(self, obj):
+        self.rows = {k: v for k, v in self.rows.items() if v is not obj}
+
+    async def commit(self): self.commits += 1
+    async def rollback(self): pass
+    async def execute(self, stmt): self.drive_files.clear()                  # "delete all DriveFile"
+    async def scalar(self, stmt): return self.drive_files[0] if self.drive_files else None
+
+
+def _drive_env(monkeypatch, handler):
+    """Configured Google credentials, a real encryption key, and httpx routed to `handler`."""
+    import httpx
+    from cryptography.fernet import Fernet
+    import app.drive as drive
+    import app.security as security
+    from app.config import settings
+    monkeypatch.setattr(settings, "google_client_id", "cid")
+    monkeypatch.setattr(settings, "google_client_secret", "csecret")
+    monkeypatch.setattr(settings, "google_redirect_uri", "https://x.test/api/admin/drive/callback")
+    monkeypatch.setattr(settings, "sin_encryption_key", Fernet.generate_key().decode())
+    security._fernet.cache_clear()
+    drive._access.update(token=None, exp=0.0)
+    monkeypatch.setattr(drive, "_client",
+                        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return drive
+
+
+def test_drive_oauth_state_is_single_use_expiring_and_matched(monkeypatch):
+    import asyncio, json, time
+    from urllib.parse import parse_qs, urlparse
+    drive = _drive_env(monkeypatch, lambda r: None)
+    db = _FakeDB()
+
+    async def go():
+        state = await drive.new_state(db)
+        q = parse_qs(urlparse(drive.auth_url(state)).query)
+        assert q["client_id"] == ["cid"] and q["state"] == [state]
+        assert q["redirect_uri"] == ["https://x.test/api/admin/drive/callback"]
+        assert q["scope"] == [drive.SCOPE] and q["access_type"] == ["offline"] and q["prompt"] == ["consent"]
+        assert await drive.check_state(db, state) is True
+        assert await drive.check_state(db, state) is False            # reuse refused
+
+        state = await drive.new_state(db)
+        assert await drive.check_state(db, "wrong") is False
+        assert await drive.check_state(db, state) is False             # a wrong guess burns it too
+
+        state = await drive.new_state(db)                              # expired
+        raw = json.loads(db.rows[(drive.Setting, drive.K_STATE)].value)
+        db.rows[(drive.Setting, drive.K_STATE)].value = json.dumps({"s": raw["s"], "exp": int(time.time()) - 1})
+        assert await drive.check_state(db, state) is False
+    asyncio.run(go())
+
+
+def test_drive_token_exchange_storage_and_refresh(monkeypatch):
+    import asyncio, httpx
+    seen = {"forms": []}
+
+    def handler(request):
+        from urllib.parse import parse_qs
+        form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+        seen["forms"].append(form)
+        if form.get("grant_type") == "authorization_code":
+            if form["code"] == "norefresh":
+                return httpx.Response(200, json={"access_token": "a"})
+            if form["code"] == "bad":
+                return httpx.Response(400, json={"error": "invalid_grant", "error_description": "Bad code"})
+            return httpx.Response(200, json={"access_token": "a1", "refresh_token": "REFRESH-SECRET", "expires_in": 3600})
+        if form.get("refresh_token") == "REFRESH-SECRET":
+            return httpx.Response(200, json={"access_token": "a2", "expires_in": 3600})
+        return httpx.Response(400, json={"error": "invalid_grant", "error_description": "Token revoked"})
+
+    drive = _drive_env(monkeypatch, handler)
+    db = _FakeDB()
+
+    async def go():
+        tokens = await drive.exchange_code("good")
+        sent = seen["forms"][0]
+        assert sent["client_secret"] == "csecret" and sent["redirect_uri"].endswith("/drive/callback")
+        for code, why in (("norefresh", "long-lived"), ("bad", "refused the sign-in")):
+            try:
+                await drive.exchange_code(code); assert False
+            except drive.DriveError as e:
+                assert why in str(e)
+
+        await drive.save_connection(db, tokens)
+        stored = db.rows[(drive.Setting, drive.K_TOKEN)].value
+        assert stored.startswith("enc:") and "REFRESH-SECRET" not in stored    # encrypted at rest
+        assert await drive.access_token(db) == "a2"
+        before = len(seen["forms"])
+        assert await drive.access_token(db) == "a2" and len(seen["forms"]) == before   # cached
+
+        drive._access.update(token=None, exp=0.0)
+        db.rows[(drive.Setting, drive.K_TOKEN)].value = drive.protect_secret("old")
+        try:
+            await drive.access_token(db); assert False
+        except drive.DriveError as e:
+            assert "Connect Google Drive again" in str(e)
+    asyncio.run(go())
+
+
+def test_secrets_are_never_stored_unencrypted(monkeypatch):
+    # protect_sin quietly stores plaintext without a key; a token that can write to the firm's
+    # Drive must refuse instead.
+    import app.security as security
+    from app.config import settings
+    monkeypatch.setattr(settings, "sin_encryption_key", "")
+    security._fernet.cache_clear()
+    try:
+        security.protect_secret("x"); assert False
+    except RuntimeError as e:
+        assert "SIN_ENCRYPTION_KEY" in str(e)
+    assert security.reveal_secret("not-encrypted") is None and security.reveal_secret(None) is None
+
+
+def test_drive_folder_is_found_reused_or_recreated(monkeypatch):
+    import asyncio, httpx
+    calls, state = [], {"trashed": False}
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "F1", "trashed": state["trashed"]})
+        return httpx.Response(200, json={"id": "F2" if state["trashed"] else "F1"})
+
+    drive = _drive_env(monkeypatch, handler)
+    db = _FakeDB()
+
+    async def go():
+        assert await drive.ensure_folder(db, "tok") == "F1"           # first time: created
+        assert calls == [("POST", "/drive/v3/files")]
+        calls.clear()
+        assert await drive.ensure_folder(db, "tok") == "F1"           # remembered: just checked
+        assert calls == [("GET", "/drive/v3/files/F1")]
+        calls.clear(); state["trashed"] = True
+        assert await drive.ensure_folder(db, "tok") == "F2"           # trashed in Drive: made again
+        assert [m for m, _ in calls] == ["GET", "POST"]
+    asyncio.run(go())
+
+
+def test_drive_upload_creates_replaces_and_recovers_from_a_deleted_file(monkeypatch):
+    import asyncio, json, httpx
+    log = []
+
+    def handler(request):
+        log.append((request.method, request.url.path, request.url.params.get("uploadType")))
+        if request.method in ("POST", "PATCH"):
+            if request.method == "PATCH" and request.url.path.endswith("/GONE"):
+                return httpx.Response(404, json={"error": {"message": "not found", "status": "NOT_FOUND"}})
+            body = json.loads(request.content)
+            log.append(("meta", body))
+            return httpx.Response(200, headers={"location": "https://up.test/session"})
+        return httpx.Response(200, json={"id": "FILE-" + str(len(request.content))})
+
+    drive = _drive_env(monkeypatch, handler)
+
+    async def go():
+        fid = await drive.upload_pdf("tok", "FOLDER", "A - 1.pdf", b"x" * 12)
+        assert fid == "FILE-12"
+        assert ("meta", {"name": "A - 1.pdf", "parents": ["FOLDER"], "mimeType": "application/pdf"}) in log
+        assert log[0] == ("POST", "/upload/drive/v3/files", "resumable")   # large files need this kind
+        log.clear()
+        assert await drive.upload_pdf("tok", "FOLDER", "A.pdf", b"yy", existing_id="E1") == "FILE-2"
+        assert log[0][:2] == ("PATCH", "/upload/drive/v3/files/E1")        # replaced, not duplicated
+        log.clear()
+        assert await drive.upload_pdf("tok", "FOLDER", "A.pdf", b"zzz", existing_id="GONE") == "FILE-3"
+        assert [m for m, *_ in log if m in ("PATCH", "POST")] == ["PATCH", "POST"]   # fell back to a new file
+    asyncio.run(go())
+
+
+def test_drive_filenames_are_safe():
+    from app.drive import safe_filename
+    assert safe_filename("Jane Doe", "4165550123", "REF-2025-00034") == "Jane Doe - 4165550123 - REF-2025-00034.pdf"
+    assert safe_filename('A/B\\C:"D"', None, "R") == "ABCD - R.pdf"
+    assert safe_filename("  ", None) == "client.pdf" and safe_filename("x" * 400).endswith("x.pdf")
+    assert len(safe_filename("x" * 400)) <= 154
+
+
+def test_drive_sync_saves_then_replaces_in_place_and_failures_are_recorded(monkeypatch):
+    import asyncio, httpx
+    from types import SimpleNamespace as NS
+    import app.pdf_generator as pdfgen
+    from app.models import Client, Submission
+
+    mode = {"fail": False}
+    puts = []
+
+    def handler(request):
+        url = str(request.url)
+        if "oauth2.googleapis.com/token" in url:
+            return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
+        if request.url.path == "/drive/v3/files" and request.method == "POST":
+            return httpx.Response(200, json={"id": "FOLDER"})
+        if request.method in ("POST", "PATCH"):
+            if mode["fail"]:
+                return httpx.Response(403, json={"error": {"message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}})
+            puts.append(request.method)
+            return httpx.Response(200, headers={"location": "https://up.test/s"})
+        return httpx.Response(200, json={"id": "DRIVE-FILE-1"})
+
+    drive = _drive_env(monkeypatch, handler)
+
+    async def fake_full(db, client_id): return b"%PDF-fake"
+    monkeypatch.setattr(pdfgen, "generate_full_file_pdf", fake_full)
+
+    db = _FakeDB()
+    db.rows[(Submission, 7)] = NS(id=7, client_id=3, reference_number="REF-2025-00007")
+    db.rows[(Client, 3)] = NS(full_name="Jane Doe", phone="(416) 555-0123")
+
+    async def go():
+        await drive.save_connection(db, {"refresh_token": "r"})
+        name = await drive.sync_submission(db, 7)
+        assert name == "Jane Doe - 4165550123 - REF-2025-00007.pdf"
+        row = db.drive_files[0]
+        assert row.drive_file_id == "DRIVE-FILE-1" and row.status == "ok" and puts == ["POST"]
+
+        await drive.sync_submission(db, 7)                       # a re-sync replaces, never duplicates
+        assert len(db.drive_files) == 1 and puts == ["POST", "PATCH"]
+
+        mode["fail"] = True                                       # Google refuses: reason is kept
+        try:
+            await drive.sync_submission(db, 7); assert False
+        except drive.DriveError as e:
+            assert "Quota exceeded" in str(e)
+    asyncio.run(go())
+
+
+def test_drive_background_sync_never_raises_and_does_nothing_when_unconnected(monkeypatch):
+    import asyncio, httpx
+    import app.database as database
+    import app.drive as drive_mod
+
+    db = _FakeDB()
+    class _Session:
+        async def __aenter__(self): return db
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(database, "Session", lambda: _Session())
+    drive = _drive_env(monkeypatch, lambda r: httpx.Response(500))
+
+    async def nosleep(_): pass
+    monkeypatch.setattr(drive_mod.asyncio, "sleep", nosleep)
+
+    async def boom(db, sid): raise RuntimeError("disk on fire")
+    async def go():
+        assert await drive.sync_safe(1) is None                   # not connected: silently skipped
+        await drive.save_connection(db, {"refresh_token": "r"})
+        monkeypatch.setattr(drive, "sync_submission", boom)
+        assert await drive.sync_safe(1) is False                  # a bug is contained, not raised
+        assert db.drive_files[0].status == "error" and "disk on fire" in db.drive_files[0].error
+        assert "disk on fire" in db.rows[(drive.Setting, drive.K_ERROR)].value   # visible on the dashboard
+    asyncio.run(go())
+
+
+def test_drive_routes_protect_the_dashboard_but_let_googles_redirect_through(monkeypatch):
+    # The callback is hit by Google's redirect, which cannot send the admin password header, so it
+    # is public and guarded by `state`; everything the dashboard calls must still need the password.
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.admin_routes import require_admin
+    from app.database import get_db
+    import app.drive as drive_mod
+
+    drive = _drive_env(monkeypatch, lambda r: None)
+    db = _FakeDB()
+    async def fake_db(): yield db
+    app.dependency_overrides[get_db] = fake_db
+    try:
+        c = TestClient(app, follow_redirects=False)
+        assert c.get("/api/admin/drive/status").status_code == 401        # password required
+        assert c.post("/api/admin/drive/connect").status_code == 401
+        assert c.post("/api/admin/drive/sync/1").status_code == 401
+        assert c.post("/api/admin/drive/disconnect").status_code == 401
+
+        r = c.get("/api/admin/drive/callback?code=c&state=forged")        # public, but needs state
+        assert r.status_code == 303 and r.headers["location"] == "/admin?drive=badstate"
+        assert c.get("/api/admin/drive/callback?error=access_denied").headers["location"] == "/admin?drive=denied"
+
+        app.dependency_overrides[require_admin] = lambda: None            # now act as the logged-in admin
+        assert c.get("/api/admin/drive/status").json() == {"configured": True, "connected": False, "last_error": None}
+        url = c.post("/api/admin/drive/connect").json()["url"]
+        state = url.split("state=")[1].split("&")[0]
+
+        async def fake_exchange(code): return {"refresh_token": "RT"}
+        monkeypatch.setattr(drive_mod, "exchange_code", fake_exchange)
+        r = c.get(f"/api/admin/drive/callback?code=c&state={state}")
+        assert r.headers["location"] == "/admin?drive=connected"
+        assert c.get("/api/admin/drive/status").json()["connected"] is True
+        assert c.get(f"/api/admin/drive/callback?code=c&state={state}").headers["location"] == "/admin?drive=badstate"
+
+        c.post("/api/admin/drive/disconnect")
+        assert c.get("/api/admin/drive/status").json()["connected"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_finished_intake_uploads_to_drive_only_after_the_reply_is_sent(monkeypatch):
+    # The upload is slow (merging PDFs, talking to Google). It must start after the client's
+    # reply has gone out and after the commit, so Drive can never delay or break the chat.
+    import asyncio
+    from types import SimpleNamespace as NS
+    import app.whatsapp_routes as wr
+
+    events = []
+    tenant = NS(id=1, phone_number_id="123", access_token="t", config={})
+    sess = NS(id=5, tenant_id=1, wa_number="19995550123", channel="whatsapp", client_id=None,
+              conversation_state_json={})
+
+    class _Res:
+        def __init__(self, v): self.v = v
+        def first(self): return self.v
+    queue = [tenant, sess]
+    class _DB:
+        async def scalars(self, stmt): return _Res(queue.pop(0))
+        def add(self, o): pass
+        async def flush(self): pass
+        async def commit(self): events.append("commit")
+    class _Session:
+        async def __aenter__(self): return _DB()
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(wr, "Session", lambda: _Session())
+
+    async def fake_advance(db, tenant, s, first_touch, text):
+        s.conversation_state_json = {"service_type": "Personal or Individual Tax", "_drive_pending": 42}
+        return "All done - thank you"
+    async def fake_send(tenant, to, body): events.append("reply")
+    monkeypatch.setattr(wr, "_advance_text", fake_advance)
+    monkeypatch.setattr(wr, "send_text", fake_send)
+    monkeypatch.setattr(wr.drive, "spawn_sync", lambda sid: events.append(f"drive:{sid}"))
+
+    asyncio.run(wr._process("123", {"from": "19995550123", "type": "text", "text": {"body": "yes"}}))
+    assert events == ["commit", "reply", "drive:42"]
+    assert "_drive_pending" not in sess.conversation_state_json       # a one-shot flag, never persisted

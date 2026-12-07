@@ -66,3 +66,24 @@ def verify_password(password: str, stored: str) -> bool:
         return False
     dk = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2 ** 14, r=8, p=1, dklen=32)
     return hmac.compare_digest(dk.hex(), dk_hex)
+
+
+# ---- Other secrets stored in the database (e.g. the Google Drive refresh token) ----
+
+def protect_secret(value: str) -> str:
+    """Encrypt a secret for storage. Unlike protect_sin this REFUSES to fall back to plaintext:
+    a token that can write to a firm's Drive must never sit in the database readable."""
+    if not settings.sin_encryption_key:
+        raise RuntimeError("SIN_ENCRYPTION_KEY is not set - refusing to store a secret unencrypted.")
+    return _PREFIX + _fernet().encrypt(value.encode()).decode()
+
+
+def reveal_secret(stored: str | None) -> str | None:
+    """Decrypt a value written by protect_secret; None if missing or unreadable."""
+    if not stored or not str(stored).startswith(_PREFIX):
+        return None
+    try:
+        return _fernet().decrypt(str(stored)[len(_PREFIX):].encode()).decode()
+    except Exception as e:
+        print(f"[security] secret decrypt failed: {e}")
+        return None

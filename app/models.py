@@ -135,3 +135,16 @@ class Escalation(Base):
     context_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DriveFile(Base):
+    """Which Google Drive file holds a submission's Full file, so a re-sync replaces it in place
+    instead of creating a duplicate, and so a failed upload is recorded and visible."""
+    __tablename__ = "drive_files"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    submission_id: Mapped[int] = mapped_column(ForeignKey("submissions.id"), unique=True, index=True)
+    drive_file_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="ok")        # ok | error
+    error: Mapped[str | None] = mapped_column(String, nullable=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

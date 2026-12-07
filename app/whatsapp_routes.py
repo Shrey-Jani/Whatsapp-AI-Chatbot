@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Request, Response
 from sqlalchemy import select
 
-from . import chat_engine, checklists, documents, pdf_generator, submission
+from . import chat_engine, checklists, documents, drive, pdf_generator, submission
 from .admin_routes import RESET_KEY, issue_reset_code
 from .config import settings
 from .database import Session
@@ -153,7 +153,8 @@ async def _process(phone_number_id: str, msg: dict):
         # Checklist cards the engine flagged for this turn - sent as images before the reply text.
         state = dict(sess.conversation_state_json or {})
         cards = state.pop("_images", None) or []
-        if cards:
+        drive_pending = state.pop("_drive_pending", None)
+        if cards or drive_pending:
             sess.conversation_state_json = state       # consumed - don't resend next turn
         await db.commit()
 
@@ -165,6 +166,8 @@ async def _process(phone_number_id: str, msg: dict):
                 log.warning("checklist image %s failed to send: %s", name, e)
         if reply:
             await send_text(tenant, wa_number, reply)
+        if drive_pending:                              # last, so Drive can never delay the client
+            drive.spawn_sync(drive_pending)
 
 
 async def _maybe_send_reset_code(db, tenant, wa_number: str, text: str) -> bool:
@@ -271,7 +274,8 @@ async def _advance_text(db, tenant, sess, first_touch, text) -> str:
     elif (done and state.get("_done") and sess.client_id is None
           and state.get("service_type") == "Personal or Individual Tax"):
         sess.conversation_state_json = state
-        client, _sub = await submission.materialize(db, tenant, sess)
+        client, sub = await submission.materialize(db, tenant, sess)
+        state["_drive_pending"] = sub.id     # uploaded to Drive after the commit and the reply
         op = _operator(tenant)
         if op:                                   # deliver the summary PDF to the operator
             try:
