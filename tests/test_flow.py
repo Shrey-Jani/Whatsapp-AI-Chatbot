@@ -1281,3 +1281,130 @@ def test_finished_intake_uploads_to_drive_only_after_the_reply_is_sent(monkeypat
     asyncio.run(wr._process("123", {"from": "19995550123", "type": "text", "text": {"body": "yes"}}))
     assert events == ["commit", "reply", "drive:42"]
     assert "_drive_pending" not in sess.conversation_state_json       # a one-shot flag, never persisted
+
+
+# ---------------------------------------------------------------- SINs in saved chat sessions
+
+def _sin_key(monkeypatch):
+    from cryptography.fernet import Fernet
+    import app.security as security
+    from app.config import settings
+    monkeypatch.setattr(settings, "sin_encryption_key", Fernet.generate_key().decode())
+    security._fernet.cache_clear()
+    return security
+
+
+def test_session_sins_are_encrypted_in_the_database_and_plain_in_memory(monkeypatch):
+    # chat_sessions kept the SIN readable even though the clients table encrypts it - which the
+    # privacy policy contradicts. The column type must encrypt on write and decrypt on read.
+    sec = _sin_key(monkeypatch)
+    from app.models import ChatSession, SessionStateJSON
+    col = ChatSession.__table__.c.conversation_state_json.type
+    assert isinstance(col, SessionStateJSON)
+
+    state = {"sin": "046454286", "spouse_sin": "130692544", "full_name": "A B", "_done": False}
+    stored = col.process_bind_param(state, None)
+    assert stored["sin"].startswith("enc:") and stored["spouse_sin"].startswith("enc:")
+    assert "046454286" not in str(stored) and "130692544" not in str(stored)    # nowhere in the row
+    assert stored["full_name"] == "A B" and stored["_done"] is False            # nothing else touched
+    assert state["sin"] == "046454286"                                          # the caller's dict untouched
+
+    assert col.process_result_value(stored, None) == state                      # round-trips in memory
+    assert col.process_bind_param(stored, None) == stored                       # saving twice never double-encrypts
+
+    legacy = {"sin": "046454286"}                                               # a row saved before this fix
+    assert col.process_result_value(legacy, None) == legacy                     # still readable, never crashes
+    assert col.process_bind_param(legacy, None)["sin"].startswith("enc:")       # and is fixed on its next save
+
+    for odd in (None, {}, {"sin": ""}, {"sin": None}):
+        assert col.process_result_value(col.process_bind_param(odd, None), None) == odd
+
+    # still plain JSONB on the database side: no migration is needed
+    from sqlalchemy.dialects import postgresql
+    assert "JSONB" in col.compile(dialect=postgresql.dialect())
+
+
+def test_an_undecryptable_session_sin_is_never_overwritten_with_junk(monkeypatch):
+    # If the key were ever wrong, reading must not replace the ciphertext with a placeholder that
+    # a later save would then encrypt - that would destroy the stored value for good.
+    sec = _sin_key(monkeypatch)
+    from app.models import ChatSession
+    col = ChatSession.__table__.c.conversation_state_json.type
+    stored = col.process_bind_param({"sin": "046454286"}, None)
+    sec._fernet.cache_clear()
+    from cryptography.fernet import Fernet
+    from app.config import settings
+    monkeypatch.setattr(settings, "sin_encryption_key", Fernet.generate_key().decode())   # a different key
+    seen = col.process_result_value(stored, None)
+    assert seen["sin"] == stored["sin"]                                         # left as ciphertext
+    assert col.process_bind_param(seen, None)["sin"] == stored["sin"]           # and saved back unchanged
+
+
+def test_finishing_an_intake_drops_the_readable_sin_from_the_session(monkeypatch):
+    # materialize() scrubs the SIN from the session, but the caller then saved its own copy of the
+    # conversation back, undoing it - so every finished intake left a readable SIN behind.
+    import asyncio
+    from types import SimpleNamespace as NS
+    import app.whatsapp_routes as wr
+
+    tenant = NS(id=1, phone_number_id="1", access_token="t", config={})     # no operator: skips the PDF send
+
+    def run(finish):
+        sess = NS(id=5, tenant_id=1, wa_number="19995550123", client_id=None,
+                  conversation_state_json={"service_type": "Personal or Individual Tax",
+                                           "sin": "046454286", "spouse_sin": "130692544",
+                                           "full_name": "A B"})
+        def advance(state, text, greeting=None):
+            if finish: state["_done"] = True
+            return "reply", finish
+        async def no_prefill(db, tenant, state): return False
+        async def materialize(db, tenant, s): return NS(id=1, full_name="A B"), NS(id=9, reference_number="REF")
+        monkeypatch.setattr(wr.chat_engine, "advance", advance)
+        monkeypatch.setattr(wr.submission, "prefill_existing", no_prefill)
+        monkeypatch.setattr(wr.submission, "materialize", materialize)
+        asyncio.run(wr._advance_text(None, tenant, sess, False, "yes"))
+        return sess.conversation_state_json
+
+    done = run(finish=True)
+    assert "sin" not in done and "spouse_sin" not in done and done["_drive_pending"] == 9
+    assert done["full_name"] == "A B"                                         # the rest is kept
+    midway = run(finish=False)
+    assert midway["sin"] == "046454286"       # still needed while the conversation runs (review step)
+
+
+def test_web_chat_also_drops_the_readable_sin_when_an_intake_finishes(monkeypatch):
+    from types import SimpleNamespace as NS
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database import get_db
+    import app.chat_routes as cr
+
+    saved = {}
+    tenant = NS(id=1)
+    class _R:
+        def __init__(self, v): self.v = v
+        def first(self): return self.v
+    queue = [tenant, None]                                    # the firm, then "no session yet"
+    class _DB:
+        async def scalars(self, stmt): return _R(queue.pop(0))
+        def add(self, o): saved["sess"] = o
+        async def flush(self): pass
+        async def commit(self): pass
+    async def fake_db(): yield _DB()
+
+    def advance(state, text, greeting=None):
+        state.update(service_type="Personal or Individual Tax", sin="046454286", _done=True)
+        return "done", True
+    async def no_prefill(db, tenant, state): return False
+    async def materialize(db, tenant, s): return NS(id=1), NS(id=9, reference_number="REF-1")
+    monkeypatch.setattr(cr.chat_engine, "advance", advance)
+    monkeypatch.setattr(cr.submission, "prefill_existing", no_prefill)
+    monkeypatch.setattr(cr.submission, "materialize", materialize)
+
+    app.dependency_overrides[get_db] = fake_db
+    try:
+        r = TestClient(app).post("/api/chat", json={"session_id": "web-test", "message": "hi"})
+        assert r.status_code == 200, r.text
+        assert "sin" not in saved["sess"].conversation_state_json
+    finally:
+        app.dependency_overrides.clear()

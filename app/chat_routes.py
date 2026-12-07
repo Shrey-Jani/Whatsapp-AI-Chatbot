@@ -7,6 +7,7 @@ from .database import get_db
 from .models import ChatSession, Client, Escalation, Tenant
 from .question_flow import FILING_SERVICES
 from .schemas import ChatRequest, ChatResponse
+from .security import SESSION_SECRET_KEYS
 
 router = APIRouter(prefix="/api")
 
@@ -77,6 +78,8 @@ async def chat(body: ChatRequest, db: AsyncSession = Depends(get_db)):
         # Only question-driven filings produce a submission; checklist-only services never do.
         elif state.get("service_type") in FILING_SERVICES and sess.client_id is None:
             _c, sub = await submission.materialize(db, tenant, sess)
+            for k in SESSION_SECRET_KEYS:    # same as WhatsApp: don't let the save below undo
+                state.pop(k, None)           # materialize's removal of the readable SINs
             # When Meta is wired, deliver the PDF + slips to the operator's WhatsApp here.
             reply += (f"\n\nYour tax summary has been prepared for our team.\n"
                       f"Your reference number: {sub.reference_number}")

@@ -3,11 +3,30 @@ from datetime import datetime
 from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
 
 from .database import Base
+from .security import protect_state, reveal_state
 
 # Every client-owned row carries tenant_id - this is what lets us sell to multiple firms
 # with isolated data. Row-Level Security (Phase 7) is enforced on this column.
+
+
+class SessionStateJSON(TypeDecorator):
+    """JSONB for a conversation's saved state, with the SIN fields encrypted at rest.
+
+    Done in the column type so every place that reads or writes the session (WhatsApp, web chat,
+    uploads, admin resume) is covered without being changed: code still sees the plain value, the
+    database never does. The column is still JSONB, so no migration is needed.
+    """
+    impl = JSONB
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return protect_state(value)
+
+    def process_result_value(self, value, dialect):
+        return reveal_state(value)
 
 
 class Tenant(Base):
@@ -93,7 +112,7 @@ class ChatSession(Base):
     channel: Mapped[str] = mapped_column(String, default="whatsapp")  # whatsapp | web
     wa_number: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
     current_question_index: Mapped[int] = mapped_column(default=0)
-    conversation_state_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    conversation_state_json: Mapped[dict] = mapped_column(SessionStateJSON, default=dict)
     language: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

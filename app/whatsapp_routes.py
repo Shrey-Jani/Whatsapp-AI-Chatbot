@@ -8,6 +8,7 @@ from .admin_routes import RESET_KEY, issue_reset_code
 from .config import settings
 from .database import Session
 from .models import ChatSession, Escalation, Setting, Tenant
+from .security import SESSION_SECRET_KEYS
 from .whatsapp import (download_media, send_document, send_image, send_template, send_text,
                        upload_media, verify_signature)
 
@@ -275,6 +276,8 @@ async def _advance_text(db, tenant, sess, first_touch, text) -> str:
           and state.get("service_type") == "Personal or Individual Tax"):
         sess.conversation_state_json = state
         client, sub = await submission.materialize(db, tenant, sess)
+        for k in SESSION_SECRET_KEYS:        # the client record now holds them encrypted; drop the
+            state.pop(k, None)               # working copy, or the save below puts them back
         state["_drive_pending"] = sub.id     # uploaded to Drive after the commit and the reply
         op = _operator(tenant)
         if op:                                   # deliver the summary PDF to the operator

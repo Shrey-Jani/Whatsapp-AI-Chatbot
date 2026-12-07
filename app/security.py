@@ -87,3 +87,38 @@ def reveal_secret(stored: str | None) -> str | None:
     except Exception as e:
         print(f"[security] secret decrypt failed: {e}")
         return None
+
+
+# ---- SINs inside a chat session's saved conversation ----
+# The bot needs the SIN readable only while the conversation runs (to validate it and show the
+# review summary). Whatever is saved to the database, though, must not contain it in the clear -
+# including sessions a client abandons halfway, which never reach the cleanup at the end.
+
+SESSION_SECRET_KEYS = ("sin", "spouse_sin")
+
+
+def protect_state(state):
+    """A copy of a session dict that is safe to store: the SIN fields encrypted, rest untouched."""
+    if not isinstance(state, dict):
+        return state
+    out = dict(state)
+    for k in SESSION_SECRET_KEYS:
+        v = out.get(k)
+        if isinstance(v, str) and v and not v.startswith(_PREFIX):     # not already encrypted
+            out[k] = protect_sin(v)
+    return out
+
+
+def reveal_state(state):
+    """The inverse, for use in memory. A value that cannot be decrypted (wrong key) is left as
+    it is rather than replaced, so a later save can never overwrite the ciphertext with junk."""
+    if not isinstance(state, dict):
+        return state
+    out = dict(state)
+    for k in SESSION_SECRET_KEYS:
+        v = out.get(k)
+        if isinstance(v, str) and v.startswith(_PREFIX):
+            plain = reveal_secret(v)
+            if plain is not None:
+                out[k] = plain
+    return out
