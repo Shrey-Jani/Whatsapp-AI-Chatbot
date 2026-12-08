@@ -1408,3 +1408,32 @@ def test_web_chat_also_drops_the_readable_sin_when_an_intake_finishes(monkeypatc
         assert "sin" not in saved["sess"].conversation_state_json
     finally:
         app.dependency_overrides.clear()
+
+
+def test_no_route_hands_out_a_client_pdf_without_the_admin_password():
+    # /api/generate-pdf/{client_id} used to return any client's summary PDF - full SIN included -
+    # to anyone, by guessing sequential ids. The only way to get a client's PDF is the dashboard's
+    # route, which needs the password.
+    from types import SimpleNamespace as NS
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database import get_db
+
+    paths = set(app.openapi()["paths"])
+    assert "/api/generate-pdf/{client_id}" not in paths
+    for p in paths:
+        assert "generate-pdf" not in p, p
+
+    class _DB:                                  # has every client (the old route would answer 200), no saved password
+        async def get(self, model, key): return NS(id=key) if model.__name__ == "Client" else None
+    async def fake_db(): yield _DB()
+    app.dependency_overrides[get_db] = fake_db
+    try:
+        c = TestClient(app, raise_server_exceptions=False)
+        for cid in (1, 36, 37):
+            assert c.get(f"/api/generate-pdf/{cid}").status_code == 404
+        # the dashboard's own route is still there, and still needs the password
+        assert "/api/admin/submissions/{submission_id}/download-pdf" in paths
+        assert c.get("/api/admin/submissions/1/download-pdf").status_code == 401
+    finally:
+        app.dependency_overrides.clear()

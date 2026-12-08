@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import chat_engine, checklists, documents, pdf_generator, pricing, submission
+from . import chat_engine, checklists, documents, pricing, submission
 from .database import get_db
-from .models import ChatSession, Client, Escalation, Tenant
+from .models import ChatSession, Escalation, Tenant
 from .question_flow import FILING_SERVICES
 from .schemas import ChatRequest, ChatResponse
 from .security import SESSION_SECRET_KEYS
@@ -118,14 +118,3 @@ async def upload(session_id: str = Form(...), file: UploadFile = File(...),
 
     await db.commit()
     return ChatResponse(reply=reply, done=False)
-
-
-@router.get("/generate-pdf/{client_id}")
-async def generate_pdf(client_id: int, db: AsyncSession = Depends(get_db)):
-    """Generate the summary PDF on demand and return it directly - nothing is stored."""
-    client = await db.get(Client, client_id)
-    if client is None:
-        return Response(status_code=404)
-    pdf = await pdf_generator.generate_tax_summary_pdf(db, client_id)
-    return Response(content=pdf, media_type="application/pdf",
-                    headers={"Content-Disposition": f'inline; filename="summary_{client_id}.pdf"'})
